@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: pgwire_test
+          POSTGRES_DB: pgwire
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          rebar3-version: "3"
+      - uses: peregrinefinch/setup-pooka@v1
+        with:
+          pooka-version: "0.5.0"
+      - run: pooka deps download
+      - run: pooka test
+        env:
+          PGWIRE_PORT: "5432"
+      - run: pooka format --check
+      - run: pooka docs

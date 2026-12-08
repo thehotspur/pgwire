@@ -1,0 +1,16 @@
+name = "pgwire"
+version = "1.0.0"
+description = "A typed PostgreSQL client for Pooka: a supervised pool, bound parameters, transactions and savepoints"
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "thehotspur", repo = "pgwire" }
+links = [
+  { title = "Issues", href = "https://github.com/thehotspur/pgwire/issues" },
+  { title = "Compiler", href = "https://github.com/pooka-lang/pooka" },
+]
+
+[dependencies]
+pgo = "0.20.0"
+pooka_stdlib = ">= 0.5.0 and < 1.0.0"
+
+[dev-dependencies]
+pooka_otp = ">= 1.3.0 and < 2.0.0"

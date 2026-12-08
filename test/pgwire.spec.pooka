@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// These tests need a PostgreSQL server. Start one with
+// `docker run -e POSTGRES_PASSWORD=pgwire_test -e POSTGRES_DB=pgwire -p 5432:5432 postgres:17`
+// and set PGWIRE_PORT to its port.
+
+module pgwire_test
+
+import pgwire.{Boolean, Integer, Null, Real, Text}
+import pooka/env
+import pooka/int
+import pooka/otp
+
+_options() -> pgwire.Options {
+  let assert Ok(Some(port)) = env.get("PGWIRE_PORT")
+  let assert Ok(port) = int.parse(port)
+  pgwire.Options("127.0.0.1", port, "postgres", "pgwire_test", "pgwire")
+}
+
+// The pool has one name per node, and tests run at the same time, so each
+// test waits for the pool to be free, starts it, and stops it afterwards.
+_with_pool(work: fn(pgwire.Pool) -> a) -> a {
+  let assert Ok(pool) = _start(_options(), 400)
+  let result = work(pool)
+  pgwire.close(pool)
+  result
+}
+
+_start(options: pgwire.Options, tries: Int) -> Result(pgwire.Pool, String) {
+  match pgwire.start_pool(options, 2) {
+    Error("The PostgreSQL pool is already running") if tries > 0 -> {
+      otp.sleep(25)
+      _start(options, tries - 1)
+    }
+    other -> other
+  }
+}
+
+test "values travel as bound parameters and come back typed" {
+  _with_pool(fn(pool) {
+    let reply = pgwire.query(
+      pool,
+      "SELECT CAST($1 AS BIGINT), CAST($2 AS DOUBLE PRECISION), CAST($3 AS TEXT), CAST($4 AS BOOLEAN), CAST($5 AS TEXT)",
+      [
+        Integer(42),
+        Real(2.5),
+        Text("Robert'); DROP TABLE books;--"),
+        Boolean(True),
+        Null()
+      ]
+    )
+    let assert Ok(found) = reply
+    assert found.rows == [
+      [
+        Integer(42),
+        Real(2.5),
+        Text("Robert'); DROP TABLE books;--"),
+        Boolean(True),
+        Null()
+      ],
+    ]
+  })
+}
+
+test "writes report the rows they changed" {
+  _with_pool(fn(pool) {
+    let _ = pgwire.query(pool, "DROP TABLE IF EXISTS pgwire_counts", [])
+    let assert Ok(_) = pgwire.query(
+      pool,
+      "CREATE TABLE pgwire_counts (name TEXT PRIMARY KEY, total BIGINT NOT NULL)",
+      []
+    )
+    let assert Ok(inserted) = pgwire.query(
+      pool,
+      "INSERT INTO pgwire_counts VALUES ($1, 1), ($2, 2)",
+      [Text("a"), Text("b")]
+    )
+    assert inserted.affected == 2
+    let assert Ok(updated) = pgwire.query(
+      pool,
+      "UPDATE pgwire_counts SET total = total + 1 WHERE name = $1",
+      [Text("b")]
+    )
+    assert updated.affected == 1
+    let assert Ok(read) = pgwire.query(
+      pool,
+      "SELECT total FROM pgwire_counts ORDER BY name",
+      []
+    )
+    assert read.rows == [[Integer(1)], [Integer(3)]]
+    let assert Ok(_) = pgwire.query(pool, "DROP TABLE pgwire_counts", [])
+  })
+}
+
+test "a transaction commits on Ok and rolls back on Error" {
+  _with_pool(fn(pool) {
+    let _ = pgwire.query(pool, "DROP TABLE IF EXISTS pgwire_ledger", [])
+    let assert Ok(_) = pgwire.query(
+      pool,
+      "CREATE TABLE pgwire_ledger (entry TEXT NOT NULL)",
+      []
+    )
+    let kept = pgwire.transaction(pool, fn() {
+      let _ = pgwire.query(
+        pool,
+        "INSERT INTO pgwire_ledger VALUES ('kept')",
+        []
+      )?
+      Ok("done")
+    })
+    assert kept == Ok("done")
+    let dropped = pgwire.transaction(pool, fn() {
+      let _ = pgwire.query(
+        pool,
+        "INSERT INTO pgwire_ledger VALUES ('dropped')",
+        []
+      )?
+      Error("changed my mind")
+    })
+    assert dropped == Error("changed my mind")
+    let assert Ok(read) = pgwire.query(
+      pool,
+      "SELECT entry FROM pgwire_ledger",
+      []
+    )
+    assert read.rows == [[Text("kept")]]
+    let assert Ok(_) = pgwire.query(pool, "DROP TABLE pgwire_ledger", [])
+  })
+}
+
+test "a savepoint undoes only its own work" {
+  _with_pool(fn(pool) {
+    assert pgwire.savepoint(pool, fn() { Ok(1) }) == Error(
+      "A savepoint requires an active PostgreSQL transaction"
+    )
+    let _ = pgwire.query(pool, "DROP TABLE IF EXISTS pgwire_steps", [])
+    let assert Ok(_) = pgwire.query(
+      pool,
+      "CREATE TABLE pgwire_steps (step TEXT NOT NULL)",
+      []
+    )
+    let outcome = pgwire.transaction(pool, fn() {
+      let _ = pgwire.query(
+        pool,
+        "INSERT INTO pgwire_steps VALUES ('outer')",
+        []
+      )?
+      let inner = pgwire.savepoint(pool, fn() {
+        let _ = pgwire.query(
+          pool,
+          "INSERT INTO pgwire_steps VALUES ('inner')",
+          []
+        )?
+        Error("undo the inner step")
+      })
+      assert inner == Error("undo the inner step")
+      Ok(Nil)
+    })
+    assert outcome == Ok(Nil)
+    assert pgwire.transaction(pool, fn() {
+      pgwire.transaction(pool, fn() { Ok(1) })
+    }) == Error(
+      "Nested PostgreSQL transactions are unavailable"
+    )
+    let assert Ok(read) = pgwire.query(
+      pool,
+      "SELECT step FROM pgwire_steps",
+      []
+    )
+    assert read.rows == [[Text("outer")]]
+    let assert Ok(_) = pgwire.query(pool, "DROP TABLE pgwire_steps", [])
+  })
+}
+
+test "failures name their kind without echoing SQL or values" {
+  _with_pool(fn(pool) {
+    assert pgwire.query(pool, "SELECT * FROM pgwire_missing", []) == Error(
+      "missing table"
+    )
+    assert pgwire.query(pool, "SELECT nothing_here", []) == Error(
+      "missing column"
+    )
+    assert pgwire.query(pool, "SELEC 1", []) == Error("invalid SQL")
+    let _ = pgwire.query(pool, "DROP TABLE IF EXISTS pgwire_unique", [])
+    let assert Ok(_) = pgwire.query(
+      pool,
+      "CREATE TABLE pgwire_unique (code TEXT PRIMARY KEY)",
+      []
+    )
+    let assert Ok(_) = pgwire.query(
+      pool,
+      "INSERT INTO pgwire_unique VALUES ($1)",
+      [Text("secret value")]
+    )
+    assert pgwire.query(
+      pool,
+      "INSERT INTO pgwire_unique VALUES ($1)",
+      [Text("secret value")]
+    ) == Error("constraint violation")
+    let assert Ok(_) = pgwire.query(pool, "DROP TABLE pgwire_unique", [])
+  })
+}
+
+test "one pool runs per node, and its size must be positive" {
+  assert pgwire.start_pool(_options(), 0) == Error(
+    "The PostgreSQL pool size must be positive"
+  )
+  _with_pool(fn(_) {
+    assert pgwire.start_pool(_options(), 1) == Error(
+      "The PostgreSQL pool is already running"
+    )
+  })
+  let wrong = pgwire.Options(
+    "127.0.0.1",
+    1,
+    "postgres",
+    "pgwire_test",
+    "pgwire"
+  )
+  assert _start(wrong, 400) == Error("Could not connect to PostgreSQL")
+}
